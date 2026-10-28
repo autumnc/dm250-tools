@@ -6,16 +6,22 @@
  * (edge=both + poll()) and drive /dev/fb0 with FBIOBLANK.
  *
  * Blank policy: blank (FB_BLANK_POWERDOWN) whenever the lid reads closed;
- * unblank (FB_BLANK_UNBLANK) only on a fresh open *transition*. The periodic
- * watchdog re-blanks a closed lid (guards against a missed edge) but never
- * unblanks, so we cannot fight the fbblank idle-blanker when the lid is open.
+ * unblank (FB_BLANK_UNBLANK) on a fresh open transition, and also on a
+ * watchdog tick when the open transition was missed -- which is exactly what a
+ * cold restore produces, because the lid opens while the SoC is powered off
+ * and no edge is ever delivered.  A watchdog tick keeps a closed lid blanked
+ * (fbblank will unblank on any input, lid shut or not).  It never unblanks an
+ * open lid it did not blank itself, so it cannot fight the fbblank
+ * idle-blanker.
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <time.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <linux/fb.h>
@@ -25,25 +31,49 @@
 #define FBDEV    "/dev/fb0"
 
 static int fb = -1;
+static int last_blank = -1; /* last state we successfully asked for */
+
+/* Timestamps matter for attribution: after a cold restore there are two
+ * candidates for who lit the panel -- the kernel's own unblank (#142) and this
+ * watchdog's missed-edge unblank -- and the coldwarp replay audit only gets to
+ * run about two minutes after the kernel's tail.  The clock here tells which
+ * one acted first. */
+static void logmsg(const char *fmt, ...)
+{
+    char buf[512];
+    struct tm tm;
+    time_t t = time(NULL);
+    localtime_r(&t, &tm);
+    size_t n = strftime(buf, sizeof buf, "%F %T ", &tm);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf + n, sizeof buf - n, fmt, ap);
+    va_end(ap);
+    fputs(buf, stderr);
+}
 
 static void blank_fb(int blank)
 {
     int v = blank ? FB_BLANK_POWERDOWN : FB_BLANK_UNBLANK;
-    if (ioctl(fb, FBIOBLANK, v) < 0)
-        fprintf(stderr, "lidscreen: FBIOBLANK=%d failed: %s\n", v, strerror(errno));
-    else
-        fprintf(stderr, "lidscreen: blank=%d\n", blank);
+    if (ioctl(fb, FBIOBLANK, v) < 0) {
+        logmsg("lidscreen: FBIOBLANK=%d failed: %s\n", v, strerror(errno));
+        return;
+    }
+    if (blank != last_blank) {
+        logmsg("lidscreen: blank=%d\n", blank);
+        last_blank = blank;
+    }
 }
 
 static int sysfs_write(const char *path, const char *val)
 {
     int fd = open(path, O_WRONLY);
     if (fd < 0) {
-        fprintf(stderr, "lidscreen: open %s: %s\n", path, strerror(errno));
+        logmsg("lidscreen: open %s: %s\n", path, strerror(errno));
         return -1;
     }
     if (write(fd, val, strlen(val)) < 0) {
-        fprintf(stderr, "lidscreen: write %s <- %s: %s\n", path, val, strerror(errno));
+        logmsg("lidscreen: write %s <- %s: %s\n", path, val, strerror(errno));
         close(fd);
         return -1;
     }
@@ -78,7 +108,7 @@ int main(int argc, char **argv)
         usleep(500000);
     }
     if (!up) {
-        fprintf(stderr, "lidscreen: gpio%d never became available, giving up\n", gpio);
+        logmsg("lidscreen: gpio%d never became available, giving up\n", gpio);
         return 1;
     }
 
@@ -87,7 +117,7 @@ int main(int argc, char **argv)
     sysfs_write(path, "in");
     snprintf(path, sizeof path, "%s/edge", base);
     if (sysfs_write(path, "both") < 0) {
-        fprintf(stderr, "lidscreen: gpio%d no 'both' edge support?\n", gpio);
+        logmsg("lidscreen: gpio%d no 'both' edge support?\n", gpio);
     }
 
     snprintf(path, sizeof path, "%s/value", base);
@@ -98,7 +128,7 @@ int main(int argc, char **argv)
         usleep(500000);
     }
     if (vfd < 0) {
-        fprintf(stderr, "lidscreen: open %s: %s\n", path, strerror(errno));
+        logmsg("lidscreen: open %s: %s\n", path, strerror(errno));
         return 1;
     }
 
@@ -108,13 +138,13 @@ int main(int argc, char **argv)
         usleep(500000);
     }
     if (fb < 0) {
-        fprintf(stderr, "lidscreen: open %s: %s\n", FBDEV, strerror(errno));
+        logmsg("lidscreen: open %s: %s\n", FBDEV, strerror(errno));
         return 1;
     }
 
     int val = read_gpio_val(vfd);
     int prev = val;
-    fprintf(stderr, "lidscreen: gpio%d initial value=%d (0=closed,1=open)\n", gpio, val);
+    logmsg("lidscreen: gpio%d initial value=%d (0=closed,1=open)\n", gpio, val);
     if (val == 0)
         blank_fb(1); /* boot with lid closed: blank now */
 
@@ -127,12 +157,12 @@ int main(int argc, char **argv)
         int r = poll(&pfd, 1, 30000);
         if (r < 0) {
             if (errno == EINTR) continue;
-            perror("lidscreen: poll");
+            logmsg("lidscreen: poll: %s\n", strerror(errno));
             break;
         }
         val = read_gpio_val(vfd);
         if (val < 0) {
-            fprintf(stderr, "lidscreen: read gpio failed: %s\n", strerror(errno));
+            logmsg("lidscreen: read gpio failed: %s\n", strerror(errno));
             usleep(500000);
             continue;
         }
@@ -141,19 +171,31 @@ int main(int argc, char **argv)
             usleep(150000);
             val = read_gpio_val(vfd);
             if (val == prev) { /* bounce, ignore */
-                fprintf(stderr, "lidscreen: bounce (still %d), ignore\n", val);
+                logmsg("lidscreen: bounce (still %d), ignore\n", val);
                 continue;
             }
             prev = val;
-            fprintf(stderr, "lidscreen: lid %s\n", val ? "OPEN" : "CLOSED");
+            logmsg("lidscreen: lid %s\n", val ? "OPEN" : "CLOSED");
             if (val == 0) blank_fb(1);
             else          blank_fb(0);
         } else {
-            /* watchdog tick: closed -> blank only, never unblank. */
-            if (val == 0 && prev != 0) {
-                prev = 0;
-                fprintf(stderr, "lidscreen: watchdog sees CLOSED, blank\n");
+            /* Watchdog tick.  A closed lid is always re-blanked: fbblank
+             * unblanks on any input regardless of the lid, and the panel has
+             * no business being lit inside a shut lid.  An open lid is only
+             * unblanked when we were the ones who blanked it -- i.e. the
+             * CLOSED->OPEN edge was missed (cold restore: the lid opened
+             * while the SoC was off).  After an idle blank by fbblank,
+             * last_blank is 0, so this never fights it. */
+            if (val == 0) {
+                if (prev != 0) {
+                    prev = 0;
+                    logmsg("lidscreen: watchdog sees CLOSED, re-blank\n");
+                }
                 blank_fb(1);
+            } else if (last_blank == 1) {
+                prev = 1;
+                logmsg("lidscreen: watchdog sees OPEN (missed edge), unblank\n");
+                blank_fb(0);
             }
         }
     }
