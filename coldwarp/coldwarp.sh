@@ -40,8 +40,8 @@ fi
 
 # #77: a lit panel hangs hibernate().  The lid path arrives here already
 # blanked (lidscreen did it); the F12 path does not, so blank unconditionally.
-# No unblank on the way out: the restored kernel unblanks itself, and if the
-# lid is still shut lidscreen re-blanks it within its 30s watchdog.
+# No unblank on this (live) side: the blob carries "panel off", and the replay
+# branch below lights it again once the restore is over.
 echo 1 > /sys/class/graphics/fb0/blank
 sleep 3
 
@@ -59,8 +59,26 @@ sleep 3
 # the replay side below deletes it there and gives warpnet its job back.
 touch /run/warpnet.off
 sv down wpa_supplicant dhcpcd 2>/dev/null
-sleep 3
-echo 0 > /sys/class/rkwifi/driver 2>/dev/null
+# sv gives up after ~7s.  A wpa_supplicant that lingers past that races the
+# unbind with an nl80211 P2P teardown aimed at a driver that is already gone
+# (Oops + dead wifi, seen 2026-10-25).  Wait for it to really exit, then kill.
+i=0
+while [ $i -lt 20 ] && [ -n "$(pgrep -x wpa_supplicant)$(pgrep -x dhcpcd)" ]; do
+    sleep 1
+    i=$((i + 1))
+done
+pkill -9 -x wpa_supplicant 2>/dev/null
+pkill -9 -x dhcpcd 2>/dev/null
+sleep 1
+# The unbind itself can wedge in dhd/sdio teardown.  Without the timeout a
+# hung write blocks this script -- and lidwarp with it -- forever; bail out
+# instead so the failure path can unpark warpnet.
+if ! timeout 30 sh -c 'echo 0 > /sys/class/rkwifi/driver' 2>/dev/null; then
+    echo "wifi unbind failed/timed out -- staying up, unparking warpnet"
+    rm -f /run/warpnet.off
+    rm -f /run/coldwarp.lock
+    exit 1
+fi
 sleep 2
 
 # Plain save (halt=0) with keepbf set by hand.  DO NOT use halt=1: the blob
@@ -75,6 +93,20 @@ echo 1 > /proc/warp/keepbf
 echo 0 > /proc/warp/halt
 echo 0 > /proc/warp/canceled
 echo 1 > /proc/warp/compress
+
+# Battery line for the drain check, and it has to be here -- BEFORE the save.
+# The blob captures memory at the snapshot; anything written after `echo disk`
+# vanishes when the image is restored (proven 2026-10-29: the live side's
+# post-save lines never appear in the restored copy of this log).  capacity can
+# dip on the restore side with no real drain (rk818 sleep_dischrg adjusts the
+# display for the off period), so the coulomb count is the honest number: the
+# restore-side audit logs cap next to the pcap the driver stored at this
+# poweroff, plus dt (RTC off seconds) on the resume line.
+echo "pre-off battery: capacity=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)%" \
+     "v=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)" \
+     "i=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)" \
+     "status=$(cat /sys/class/power_supply/battery/status 2>/dev/null)"
+
 sync
 
 echo "saving ..."
@@ -86,6 +118,13 @@ echo "save returned rc=$rc uptime=$(cut -d. -f1 /proc/uptime)"
 # power would lose it outright and leave warpnet parked with no way back in.
 if [ "$rc" != "0" ]; then
     echo "save failed -- staying up, unparking warpnet"
+    # The blob may have armed W5BF before the failure.  Left behind, the next
+    # POWER is a cold restore of a half-written image -- the "won't boot"
+    # state.  Drop the two U-Boot gates exactly like nowarp.sh, but leave
+    # W5HD at p5+0 alone: clearing that kills warp until it is restored.
+    dd if=/dev/zero of=/dev/mmcblk0p5 bs=1024 seek=128 count=1 conv=notrunc 2>/dev/null
+    dd if=/dev/zero of=/dev/mmcblk0p5 bs=1 seek=126976 count=8 conv=notrunc 2>/dev/null
+    sync
     rm -f /run/warpnet.off
     rm -f /run/coldwarp.lock
     exit 1
@@ -112,6 +151,80 @@ if [ "$bf" = "57354246" ]; then
 fi
 
 echo "restored side -> not powering off; handing warpnet its job back"
+
+# Panel.  The blob was written with the screen blanked (#77), and the only
+# thing that unblanks fbblank is an input event -- opening the lid is not one.
+# On 2026-10-28 the kernel's own cold-restore unblank did not leave a usable
+# panel (logo, then black for the whole restored session), so repeat the sysfs
+# unblank here as the userspace last word.  By now pinmux, clocks and the
+# backlight device are all up, and this is the exact call that lit the panel in
+# the cw147 bench.  If the lid is shut, leave it dark; lidscreen owns that.
+lid=$(cat /sys/class/gpio/gpio20/value 2>/dev/null)
+
+# Display registers via memdump, which mmaps /dev/mem: plain read() on /dev/mem
+# cannot reach MMIO on ARM (valid_phys_addr_range only admits the RAM span).
+# A clock-gated LCDC reads back ffffffff, so ffffffff means "left off", not
+# garbage.  Healthy is gpio0 09000000 (b24 panel power, b27 backlight enable),
+# WIN0_YRGB_MST 10000000 (framebuffer base; 0 = snow), grf150 0000034c (LVDS
+# on; 0000030c = off).
+disp_sample() {
+    _g=$(/root/bin/memdump r 0x2007c000 1 2>/dev/null | awk 'NR==1{print $2}')
+    _mst=$(/root/bin/memdump r 0x1010e020 1 2>/dev/null | awk 'NR==1{print $2}')
+    _grf=$(/root/bin/memdump r 0x20008150 1 2>/dev/null | awk 'NR==1{print $2}')
+    echo "[disp:$1] bl_power=$(cat /sys/class/backlight/*/bl_power 2>&1)" \
+         "brightness=$(cat /sys/class/backlight/*/brightness 2>&1)"
+    if [ -n "$_g" ]; then
+        echo "[disp:$1] gpio0=$_g pwr(b24)=$(( (0x$_g >> 24) & 1 ))" \
+             "bl_en(b27)=$(( (0x$_g >> 27) & 1 ))"
+    else
+        echo "[disp:$1] gpio0 unreadable (memdump missing?)"
+    fi
+    echo "[disp:$1] WIN0_YRGB_MST=$_mst grf150=$_grf"
+}
+
+# Persistent audit slot.  Anything after the restore is safe to put on ext4:
+# the live side wrote nothing between the save and the poweroff, so this
+# session's view is the authoritative one.
+#
+# The disp pre-unblank sample is the kernel-side datapoint: whether #142's
+# warp_display_unblank() left a lit panel can only be seen BEFORE the userspace
+# unblank below -- once that runs the evidence is gone.  On 10/28 the panel was
+# dark for the whole restored session, so a failing pre-unblank sample is what
+# that incident would look like in this log.
+{
+    echo "=== cold restore $(date '+%F %T') up=$(cut -d. -f1 /proc/uptime) lid=$lid"
+    echo "[bat:restore] capacity=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)%" \
+         "v=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)" \
+         "ac=$(cat /sys/class/power_supply/ac/online 2>/dev/null)"
+    # The gauge re-runs its probe path on resume, so the newest dsoc= line is
+    # this restore's reading -- and its pcap= field is the coulomb count the
+    # driver stored at the poweroff, i.e. the pre-off baseline.  The resume
+    # line adds dt= (RTC off seconds) next to cap=.
+    /usr/bin/dmesg 2>/dev/null | /bin/grep 'rk818-bat: dsoc=' | tail -1 \
+        | sed 's/^/[bat:probe] /'
+    /usr/bin/dmesg 2>/dev/null | /bin/grep 'rk818-bat: resume:' | tail -1 \
+        | sed 's/^/[bat:resume] /'
+    disp_sample pre-unblank
+} >> /var/log/warp-power.log 2>/dev/null
+
+if [ "$lid" != "0" ]; then
+    echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null \
+        && echo "panel unblanked (lid=${lid:-unreadable})"
+
+    # fbblank keeps its idle deadline in wall-clock time().  The restore just
+    # jumped that clock forward by the entire off period, so its next wakeup
+    # sees an idle of hours and blanks a panel nobody touched.  A restart
+    # re-bases the deadline on the restored clock (and clears its stale
+    # "already blanked" idea).  Only restart it when the panel is meant to be
+    # on: on SIGTERM fbblank unblanks first, and with the lid shut that would
+    # light the panel for the ~30s until lidscreen's watchdog closes it again.
+    sv restart fbblank 2>/dev/null
+
+    disp_sample post-unblank >> /var/log/warp-power.log 2>/dev/null
+else
+    echo "lid closed -- panel left dark; lidscreen unblanks it on open"
+fi
+
 # The wifi driver was unbound for the save, so this session comes back with no
 # wlan0.  Un-parking warpnet is what re-enumerates the SDIO card and brings the
 # link back (~95s in the cw150 runs).  Leave it parked and the board restores

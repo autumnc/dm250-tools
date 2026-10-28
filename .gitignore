@@ -1,6 +1,10 @@
 target/
 blctl/blctl
 fbblank/fbblank
+lidscreen/lidscreen
+memdump/memdump
+powerkey/powerkey-armhf
 wifi-tui-armhf
 wifi-tui-armhf-static
 fcitx5-fbterm/build/
+ekphos

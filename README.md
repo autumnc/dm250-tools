@@ -58,5 +58,6 @@ flomo 笔记快速发送 TUI 工具。登录后进入编辑器，写完 Ctrl+S �
 |------|------|----------|
 | blctl | C | `arm-linux-gnueabihf-gcc` 或 `zig cc --target=arm-linux-musleabihf -static` |
 | fbblank | C | `zig cc --target=arm-linux-musleabihf -static` |
+| memdump | C | `arm-linux-gnueabihf-gcc`（调试用，读物理寄存器；用法见 WARP.md §6.3） |
 | qsend | Rust | `cargo-zigbuild --target armv7-unknown-linux-gnueabihf` |
 | wifi-tui | Rust | `cargo +nightly build -Z build-std --target armv7-unknown-linux-gnueabihf` |

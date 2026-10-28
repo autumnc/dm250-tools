@@ -163,15 +163,25 @@ exec >>/tmp/coldwarp.log 2>&1        # tmpfs：存盘到断电之间不写 ext4
    echo 0 > /proc/warp/halt          # 见 §3.3：绝不能用 halt=1
    echo 0 > /proc/warp/canceled
    echo 1 > /proc/warp/compress
+   echo "pre-off battery: capacity=… v=… i=… status=…"   # 必须在 echo disk 之前
    sync
    echo disk > /sys/power/state
    ```
+   > ⚠ 电量对照那行**必须写在 `echo disk` 之前**：blob 在快照瞬间捕获内存，
+   > 存盘之后活侧写的任何东西都不会出现在恢复侧的 `/tmp/coldwarp.log` 里
+   > （2026-10-29 实测：放在 `poweroff -f` 前的那行在恢复侧整行消失）。
 5. **replay 守卫**（本脚本最容易写错的地方）：
    ```sh
    bf=$(dd if=/dev/mmcblk0p5 bs=1 skip=$((0x20000)) count=4 | od -An -tx1 | tr -d ' \n')
    if [ "$bf" = "57354246" ]; then   # W5BF 还在 ⇒ 活侧
        sync; /usr/bin/poweroff -f
    else                              # 已被 U-Boot 冷恢复 ⇒ 这是重放
+       audit_before_unblank          # 恢复时间/up=uptime/电量 + disp_sample pre-unblank
+       if [ "$(cat /sys/class/gpio/gpio20/value)" != 0 ]; then
+           echo 0 > /sys/class/graphics/fb0/blank   # 点亮面板
+           sv restart fbblank      # 墙钟被 RTC 跳了一整段掉电时长，重置空闲基准
+           disp_sample post-unblank
+       fi
        rm -f /run/warpnet.off; rm -f /run/coldwarp.lock
    fi
    ```
@@ -185,11 +195,39 @@ exec >>/tmp/coldwarp.log 2>&1        # tmpfs：存盘到断电之间不写 ext4
    - 存盘失败（`rc != 0`）时**绝不能断电**：会话还活着，切电等于丢会话；脚本会解开 warpnet 的 park 并退出。
    - **锁必须留在 `/run`（tmpfs），且必须由被恢复的一侧删掉**——`/run` 随 blob 一起恢复，
      不删的话冷恢复后的会话再也发不起冷 warp。
+   - **重放侧必须自己点亮屏幕**（2026-10-28 事故）：存盘镜像里的面板是关的，而能唤醒
+     fbblank 的只有输入事件——开盖不是输入事件。所以「开盖 → 硬件上电 → 冷恢复」这条路
+     没有任何东西会点亮面板（内核 #142 的 `warp_display_unblank()` 这次也没能点起来）。
+     重放侧在盖子开着时补一次 `echo 0 > fb0/blank`（cw147 验证过的同一条调用），
+     并 `sv restart fbblank`：它的空闲计时用墙钟 `time()`，恢复时 RTC 把墙钟往前跳了
+     一整段掉电时长，重启才能把基准落到恢复后的时钟上。
+   - 恢复侧写 ext4 是安全的（活侧存盘后没写过任何东西，不存在分歧），
+     所以重放侧把恢复时间（带 `up=`，即恢复后的 `/proc/uptime`）、盖子状态、`battery` sysfs 电量，
+     以及 dmesg 里最近一条 `rk818-bat: dsoc=…` 和 `rk818-bat: resume: …` 追加到
+     `/var/log/warp-power.log`（分别标 `[bat:probe]` / `[bat:resume]`）；正常开机由 `/etc/rc.local` 写同一文件。
+     - 恢复时 rk818 电量计会**重跑 probe + resume**，所以这两行是**恢复侧本次读数**，不是存盘前的旧行。
+       `probe` 行的 `pcap=` 是驱动在断电瞬间存下的库仑计数（**存盘前基线**），`resume` 行给
+       `dt=`（RTC 掉电秒数）和 `cap=`；`cap` 跨断电基本不变 ⇒ 真断电。
+     - `dsoc` 的差**不可**当耗电判据：rk818 `sleep_dischrg` 会按掉电时长扣显示值。
+   - **内核侧证据只能在用户态点亮之前采**：重放侧在 `echo 0 > fb0/blank` **之前**用
+     `memdump` 读 gpio0 / `WIN0_YRGB_MST` / `grf150`，点亮后再读一次（`pre-unblank` /
+     `post-unblank` 两组，见 §6.3）。#142 的 `warp_display_unblank()` 到底有没有把面板
+     点起来，只有 pre 那组能回答——用户态点亮一执行，证据就没了。
+   - **pre-unblank 的时间差**：冷恢复内核尾部（journal 1–7、`fb0 unblanked`、`mode:0`）
+     在 up≈10217 就打完，而用户态重放要等 thaw + 内核侧 bcmdhd/SDIO 重枚举，直到
+     up≈10381 才跑到审计块（2026-10-29 实测差 ~164 s）。这段空窗里 lidscreen 的 30 s
+     看门狗也可能补点亮，所以 pre 组健康只能说明「有人点亮了」；要分清是谁，看
+     `/tmp/lidscreen.log` 的时间戳（lidscreen 已带 `%F %T` 前缀）与审计头 `up=` 的先后。
 
 ### 4.3 合盖策略（三段，阈值 5 分钟）
 
-`lidscreen` 已经做对了屏幕部分（轮询 `gpio20`，低有效：0=合盖；`edge=both` + `poll()`；
-合盖 `FBIOBLANK(POWERDOWN)`，只在开盖跳变时 unblank；30 s 看门狗只重关不点亮）。
+`lidscreen` 负责屏幕（轮询 `gpio20`，低有效：0=合盖；`edge=both` + `poll()`；
+合盖 `FBIOBLANK(POWERDOWN)`，开盖跳变时 unblank）。30 s 看门狗只做两件「补漏」的事：
+合盖时始终重关（fbblank 对任何输入都会亮屏，盖子合着也不能亮），开盖且上一次是自己关的
+（`prev == 0`）时补点亮——冷恢复就是这种情况：盖子在 SoC 断电期间被打开，边沿根本没送到。
+空闲关屏后盖子是开的，看门狗不会去点亮，所以不会和 fbblank 打架。
+日志每行带 `%F %T` 时间戳（`/tmp/lidscreen.log`）：冷恢复后「内核 #142 点亮」与
+「看门狗漏沿补点亮」都合法，只有时间戳能分清是哪条路先动的手。
 **`lidwarp` 只拥有「计时 + 断电」**，不碰 lidscreen，避免改坏已验证的熄灭/点亮逻辑。
 
 ```
@@ -202,12 +240,23 @@ TICK=5  LIMIT=300                 # LID=/sys/class/gpio/gpio20/value
 |---|---|---|---|
 | **1** | 合盖 | lidscreen 熄屏；系统照常运行（**不存盘**） | — |
 | **2** | 5 min 内开盖 | lidscreen 点亮；`closed` 清零；会话从未中断，瞬时可用 | 直接继续 |
-| **3** | 合盖满 5 min | `coldwarp.sh`：已熄屏 → 存盘 → replay 守卫 → **自动断电** | **按 POWER**（开盖不唤醒） |
+| **3** | 合盖满 5 min | `coldwarp.sh`：已熄屏 → 存盘 → replay 守卫 → **自动断电** | **按 POWER 或开盖**（开盖 = 硬件上电，见下） |
 
 设计取舍：合盖**不做热 warp**。热 warp 是原地存/恢复，屏幕本来就由 lidscreen 管；
 存盘那 ~25 s 只会白写一次 p5，还把 **#77 存盘挂死**从「偶发」变成「每次合盖」。
 
 外电在位时 `coldwarp.sh` 拒绝（§4.2 第 1 点），所以接充电器合盖 ⇒ 保持「熄屏但运行」。
+
+> **开盖 = 硬件上电**（2026-10-25 实测 + 官方说明书："When the LCD screen is opened or
+> charging is started, the unit automatically switches on"）。开盖开关直接接在 rk818 的
+> 上电通路上，等效按一次 POWER：断电状态下**软件无法阻止**，`lidwarp`/`coldwarp` 也看不到
+> 这次唤醒。所以：(1) 正常关机后再开盖会自动开机，不是 U-Boot 或 lid 检测出错；
+> (2) 插充电器同样会自动上电；(3) 原厂固件合盖还会自动关机，本移植**不做**——合盖只熄屏，
+> 5 分钟后冷 warp。想让它保持关机就只能保持合盖。
+>
+> **外部磁铁也能伪造「开」**（2026-10-25 实测：合盖、电池、关机两分钟后被旁边的磁铁唤醒，
+> `lidscreen.log` 里留下 `lid OPEN`/`lid CLOSED` 循环）。同一个机制还会在开机合盖时亮屏、
+> 把 `lidwarp` 的 5 分钟计时清零。关机状态下软件无法拦截，只能避开磁铁或改硬件。
 
 > 已知边界：`lidwarp` 随 DRAM 被冷恢复，若盖仍合着，5 分钟后会再冷 warp 一次。
 > 这其实是正确行为（盖合着＝没人用）；若要改，让它在恢复后等一个开盖跳变再重新计时。
@@ -314,12 +363,46 @@ cat /sys/class/power_supply/ac/online
 
 > ⚠ `cw146.sh` 的 `p5off()` 会清零 p5+0 的 W5HD ⇒ **warp 全废**。它是历史台架，别当模板。
 
+### 6.3 `memdump` —— 物理寄存器读取（`memdump/memdump.c`）
+
+```bash
+arm-linux-gnueabihf-gcc -O2 -o memdump memdump.c   # 部署到 /root/bin/memdump
+/root/bin/memdump r 0x2007c000 4
+```
+
+```
+0x2007c000 09000000
+0x2007c004 4b020000
+0x2007c008 00000000
+0x2007c00c 00000000
+```
+
+- **必须 mmap，不能 read()**：ARM 的 `/dev/mem` 走 `valid_phys_addr_range()`
+  （`arch/arm/mm/mmap.c`），只放行 RAM 段，外设地址一律 `EFAULT`——`dd if=/dev/mem` 读
+  `0x2007c000` 只会得到 "Bad address"。mmap 只查物理范围上限，RAM 外的页自动 non-cached
+  （`phys_mem_access_prot`）。
+- 每个字一行 `0x<地址> <8 位小写 hex>`，台架脚本按 `awk '{print $2}'` 取值。
+- **`ffffffff` = 时钟门控读回**，不是垃圾值：LCDC 关时钟时整块寄存器都长这样
+  （与 #139/#140 的非活体捕获问题同源）。
+- `coldwarp.sh` 重放分支用它做 `pre-unblank` / `post-unblank` 两组采样，写进
+  `/var/log/warp-power.log`——这是 #142 在真实合盖冷 warp 下唯一的核内证据。
+
+| 地址 | 内容 | 健康值 |
+|---|---|---|
+| `0x2007c000` | GPIO0 SWPORT_DR | `09000000`（b24 面板电源、b27 背光使能）；熄屏 `00000000` |
+| `0x2007c004` | GPIO0 SWPORT_DDR | `4b020000`（b24/b25/b27/b30 是输出） |
+| `0x1010e020` | LCDC WIN0_YRGB_MST | `10000000`；`00000000` = 雪花，`ffffffff` = 门控 |
+| `0x20008150` | GRF LVDS 控制（grf150） | `0000034c` 开；`0000030c` 关 |
+| `0x101100b0` | mipi_lvds_ctl | 读得到即总线活着（门控时 `ffffffff`） |
+
 ---
 
 ## 7. 救砖与常见陷阱
 
 ### 救砖
-只用 `dd` 清 **bootflag** 与**冷标记**，**保留 p5+0 的 W5HD**：
+只用 `dd` 清 **bootflag** 与**冷标记**，**保留 p5+0 的 W5HD**。设备上有现成脚本
+`/root/bin/clearwarp.sh`（源码 `coldwarp/clearwarp.sh`），只做下面两条并打印前后值，
+可从 recovery 启动后的 shell 直接跑：
 
 ```sh
 dd if=/dev/zero of=/dev/mmcblk0p5 bs=1024 seek=128 count=1 conv=notrunc   # 清 W5BF
@@ -337,12 +420,15 @@ sync
 7. **设备上 `grep` 是 `rg` 的包装函数** ⇒ 一律用 `/bin/grep`，否则匹配语义会被静默改掉。
 8. **写断点 `warp_watch` 武装状态下重 I/O 会间歇 soft-lockup** ⇒ 刷机前务必
    `echo 0 > /proc/warp_watch_auto` 与 `/proc/warp_watch`（`flash-p2.sh` 已内置）。
+9. **冷 warp 存盘后、恢复前不要改 `/root/bin/coldwarp.sh`** ⇒ 重放侧是同一个 shell
+   进程从磁盘**按偏移继续读**脚本，文件一改内容就错位（可能执行到半行）。部署新脚本
+   要趁板子正常开机、没有待恢复的 blob 时做。
 
 ### 判据速查（显示）
-| 观察 | 健康值 | 故障含义 |
+| 观察（`memdump r <addr>`，见 §6.3） | 健康值 | 故障含义 |
 |---|---|---|
-| gpio0 低 8 位 | `09000000`（b27=背光使能） | b27=0 ⇒ 屏幕黑（#142 未生效） |
-| `1010e020`（WIN0_YRGB_MST） | `10000000` | `00000000`/`ffffffff` ⇒ 雪花（指向地址 0） |
+| gpio0 `2007c000` | `09000000`（b24 面板电源、b27 背光使能） | b27=0 ⇒ 背光没开（#142 未生效 / 面板熄灭） |
+| `1010e020`（WIN0_YRGB_MST） | `10000000` | `00000000` ⇒ 雪花（指向地址 0）；`ffffffff` ⇒ LCDC 未恢复/门控（读全 1） |
 | LVDS `grf150` | `0000034c` | `0000030c` ⇒ LVDS off（#141） |
 | 键盘 i2c 0x80 / 0xF3 | `0x03` / `0x03` | 读须 `i2cget -f -y 0 0x45`（驱动占 0x45） |
 
