@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /root/bin/powerkey >>/tmp/powerkey.log 2>&1
