@@ -2,9 +2,16 @@
 # coldwarp.sh -- Lineo Warp!! cold warp on demand.
 #
 # A cold warp is a plain save (the only path on which the blob arms the W5BF
-# bootflag at p5+0x20000) followed by an ordinary poweroff.  Both halves matter:
-# keepbf must be set for the save so the bootflag survives it, and the poweroff
+# bootflag at p5+0x20000) followed by cutting the power.  Both halves matter:
+# keepbf must be set for the save so the bootflag survives it, and the cut
 # below is what lets U-Boot take over on the next POWER press.
+#
+# The cut is a direct PMIC DEVCTRL bit0 write over /dev/i2c-0, NOT
+# reboot(RB_POWER_OFF): rk818_device_shutdown() retries that write ten times
+# and then parks the CPU in while(1) wfi() whatever happened, so a failed write
+# leaves the board powered and frozen with no way back (2026-10-29: 13 h, ~5 Ah
+# drained, panel lit).  The userspace path returns on failure, which is what
+# lets this script clear the bootflag and hand the session back instead.
 #
 # The session that comes back is NOT this one continuing -- U-Boot rewinds DRAM
 # to the save instant, so this script is replayed from the `echo disk` return.
@@ -139,15 +146,115 @@ bf=$(dd if=/dev/mmcblk0p5 bs=1 skip=$((0x20000)) count=4 2>/dev/null \
 echo "post-save bootflag=$bf"
 
 if [ "$bf" = "57354246" ]; then
-    echo "live side -> poweroff (U-Boot cold-restores on the next POWER)"
+    echo "live side -> cutting power (U-Boot cold-restores on the next POWER)"
     sync
-    # -f: straight to reboot(RB_POWER_OFF), i.e. the kernel's device_shutdown()
-    # and rk818 do the cutting.  WITHOUT it busybox signals init first, runit
-    # then runs its shutdown scripts and umounts -- and that umount flushes
-    # whatever the dying services wrote, which is the ext4 divergence this
-    # script exists to avoid.  This is as close to the vendor's "save, then cut
-    # power at once" as software gets.
-    /usr/bin/poweroff -f
+
+    # The resume half of the save re-ran the display bring-up (earlydisp), so
+    # the panel is lit again here.  If the cut fails, a closed lid must not
+    # leave a lit screen in a bag (2026-10-29: 13 h, ~5 Ah).
+    echo 1 > /sys/class/graphics/fb0/blank 2>/dev/null
+
+    # Test knob: /run/fake_lrtc_secs holds N to make the coming restore report
+    # dt as if the board had been off N seconds longer.  Off-duration is the
+    # only thing that separates the rounds that freeze from the ones that do
+    # not (overnight vs minutes), and waiting out a night per attempt is not a
+    # test loop.  Wind the HW RTC back N for the store, then put it right: the
+    # driver reads the RTC register straight as a UTC epoch, so "@epoch" is
+    # exact.  One-shot -- the file is consumed here.
+    fake=
+    if [ -r /run/fake_lrtc_secs ]; then
+        fsec=$(cat /run/fake_lrtc_secs 2>/dev/null)
+        rm -f /run/fake_lrtc_secs
+        case $fsec in
+        ''|*[!0-9]*) echo "fake_lrtc: bad value '$fsec', ignored" ;;
+        *)
+            if hwclock --set --date "@$(( $(date +%s) - fsec ))" \
+                    --utc --noadjfile; then
+                fake=$fsec
+                echo "fake_lrtc: HW RTC back ${fsec}s for the LRTC store"
+            else
+                echo "fake_lrtc: hwclock set failed"
+            fi
+            ;;
+        esac
+    fi
+
+    # poweroff -f used to have rk818_rtc_shutdown record LRTC for us; the
+    # direct cut below does not run device_shutdown(), so ask the RTC driver
+    # itself (same store, alarm registers reused as NV).  This is PMIC state,
+    # not image state, so it belongs at the cut, not before the save.  A
+    # failure is harmless: an LRTC left invalid only makes the restore report
+    # dt=0 and skip the display-only sleep_dischrg adjustment.
+    [ -w /sys/class/rtc/rtc0/update_tc ] \
+        && echo 1 > /sys/class/rtc/rtc0/update_tc 2>/dev/null
+
+    if [ -n "$fake" ]; then
+        hwclock --set --date "@$(date +%s)" --utc --noadjfile \
+            && echo "fake_lrtc: HW RTC restored" \
+            || echo "fake_lrtc: HW RTC restore failed"
+    fi
+
+    # Cut the power through the PMIC's DEVCTRL bit0 -- the exact register write
+    # rk818_device_shutdown() makes.  Do NOT use reboot(RB_POWER_OFF) here: it
+    # retries the write ten times and then sits in while(1) wfi() regardless of
+    # the outcome.  That is the 2026-10-29 failure: the save's noirq phase left
+    # the i2c controller timing out, the DEVCTRL writes never went out, and the
+    # board stayed powered, lit and frozen for 13 h.  From userspace the
+    # failure is visible and we can give the session back.
+    #
+    # /proc/wdt is armed by /etc/sv/wdt-arm and fed by a kernel thread every
+    # 500 ms (28 s period, see kernel/rk312x_wdt.c).  Feeding is stopped around
+    # each attempt so a hung i2c transfer resets the board -- W5BF is still
+    # armed, so U-Boot brings the session straight back -- instead of freezing.
+    PET=/sys/module/rk312x_wdt/parameters/petting
+    echo 1 > /proc/wdt 2>/dev/null
+    cut_failed=1
+    n=0
+    if command -v i2cset >/dev/null 2>&1; then
+        while [ "$n" -lt 8 ]; do
+            n=$((n + 1))
+            echo 0 > "$PET" 2>/dev/null
+            v=$(i2cget -f -y 0 0x1c 0x4b 2>/dev/null)
+            if [ -n "$v" ]; then
+                i2cset -f -y 0 0x1c 0x4b $((v | 1)) 2>/dev/null
+                # A DEV_OFF that takes effect kills the board right here;
+                # waking up from the sleep means the PMIC did not cut.
+                sleep 1
+                echo "cut $n: still alive (DEVCTRL=$(i2cget -f -y 0 0x1c 0x4b 2>&1))"
+            else
+                echo "cut $n: DEVCTRL unreadable"
+            fi
+            echo 1 > "$PET" 2>/dev/null
+            sleep 1
+        done
+    else
+        echo "i2cset missing -- falling back to poweroff -f"
+        cut_failed=0
+    fi
+
+    if [ "$cut_failed" = "0" ]; then
+        /usr/bin/poweroff -f
+    fi
+
+    # The PMIC would not cut.  Clear the two U-Boot gates -- the image is dead
+    # now, and a W5BF left armed would cold-restore a snapshot whose session
+    # has moved on -- restart the watchdog petter, unblank if the lid is open,
+    # and hand the session back with wifi restored and the screen dark.
+    # exit 2 tells lidwarp this was a cut failure: it must NOT escalate to an
+    # ordinary poweroff, that is the same rk818 write that just failed.
+    echo 1 > "$PET" 2>/dev/null
+    echo "PMIC DEV_OFF failed after $n tries -- clearing U-Boot gates, staying up"
+    dd if=/dev/zero of=/dev/mmcblk0p5 bs=1024 seek=128 count=1 conv=notrunc 2>/dev/null
+    dd if=/dev/zero of=/dev/mmcblk0p5 bs=1 seek=126976 count=8 conv=notrunc 2>/dev/null
+    sync
+    rm -f /run/warpnet.off
+    rm -f /run/coldwarp.lock
+    lid=$(cat /sys/class/gpio/gpio20/value 2>/dev/null)
+    if [ "$lid" != "0" ]; then
+        echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null
+        sv restart fbblank 2>/dev/null
+    fi
+    exit 2
 fi
 
 echo "restored side -> not powering off; handing warpnet its job back"

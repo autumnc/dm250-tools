@@ -24,14 +24,26 @@
 # battery dies (2026-10-25).  After MAXFAIL attempts spanning ~15 min the lid
 # is still shut and nobody is using the session, so fall back to an ordinary
 # poweroff -- the save already failed, so there is no image to protect.
+#
+# coldwarp exits 2 when the save worked but the PMIC refused the DEV_OFF
+# write.  That is not a save failure, and an ordinary poweroff is the same
+# sick rk818 write, so the fallback above must not run.  Instead back off
+# COOLDOWN seconds between attempts (each one costs a whole p5 write) and
+# after MAXCUT of those leave the board up and dark until someone opens the
+# lid -- the session is still there, only the power cut is broken.
 LID=/sys/class/gpio/gpio20/value
 AC=/sys/class/power_supply/ac/online
 TICK=5
 LIMIT=300
 MAXFAIL=3
+MAXCUT=4
+COOLDOWN=1800
 
 closed=0
 fails=0
+cutfails=0
+next=0
+gave_up=0
 while :; do
 	if [ "$(cat $LID 2>/dev/null)" = "0" ]; then
 		closed=$((closed + TICK))
@@ -40,15 +52,30 @@ while :; do
 			# starts its next five minutes from scratch instead of
 			# firing again the instant it thaws.
 			closed=0
+			now=$(date +%s)
 			if [ "$(cat $AC 2>/dev/null)" != "0" ]; then
 				# coldwarp refuses on AC by design; not a failure.
 				fails=0
+				cutfails=0
+				next=0
+				gave_up=0
+			elif [ "$gave_up" = "1" ] || [ "$now" -lt "$next" ]; then
+				:	# staying up, dark, until the lid opens / cooldown
 			else
 				echo "$(date '+%F %T') lid shut ${LIMIT}s -- cold warp" >>/tmp/lidwarp.log
 				timeout -k 10 180 /root/bin/coldwarp.sh
 				rc=$?
 				if [ "$rc" = "0" ]; then
 					fails=0
+					cutfails=0
+				elif [ "$rc" = "2" ]; then
+					cutfails=$((cutfails + 1))
+					next=$((now + COOLDOWN))
+					echo "$(date '+%F %T') cut failed (${cutfails}/${MAXCUT}), left up dark -- next try in ${COOLDOWN}s" >>/tmp/lidwarp.log
+					if [ "$cutfails" -ge "$MAXCUT" ]; then
+						gave_up=1
+						echo "$(date '+%F %T') ${cutfails} cut failures -- leaving it up until the lid opens" >>/tmp/lidwarp.log
+					fi
 				else
 					fails=$((fails + 1))
 					echo "$(date '+%F %T') cold warp failed rc=$rc (${fails}/${MAXFAIL})" >>/tmp/lidwarp.log
@@ -69,6 +96,9 @@ while :; do
 	else
 		closed=0
 		fails=0
+		cutfails=0
+		next=0
+		gave_up=0
 	fi
 	sleep $TICK
 done
