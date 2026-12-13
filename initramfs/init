@@ -1,0 +1,176 @@
+#!/bin/ash
+export PATH="/bin:/sbin:/usr/bin"
+
+mount -n -t proc proc /proc
+mount -n -t sysfs sysfs /sys
+/sbin/mdev -s 2>/dev/null
+
+# ---- auto fsck before the first rw mount -------------------------------
+# coldwarp.sh marks p7/p8/p25 for a check (tune2fs -E force_fsck) just before
+# the DRAM snapshot, and tune2fs -c/-i keeps a periodic fallback.  Check here:
+# this init mounts them rw before runit's fsck -A, which skips mounted fs.
+# e2fsck/tune2fs live on p7, so mount it read-only with noload (no journal
+# replay), copy both and their libs to ramfs, unmount, then work on unmounted
+# devices -- never repair a filesystem it is executing from.  Ordinary boots
+# stay silent: the gate reads a few superblock bytes per device and returns.
+[ -e /dev/kmsg ] || mknod /dev/kmsg c 1 11 2>/dev/null
+[ -e /dev/kmsg ] && KMSG=/dev/kmsg || KMSG=/dev/null
+log_fsck() { echo "boot-fsck: $*" > "$KMSG" 2>/dev/null; echo "boot-fsck: $*"; }
+sb16() { dd if="$1" bs=1 skip="$2" count=2 2>/dev/null | /bin/busybox od -An -tu2 | sed "s/ //g"; }
+sb32() { dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | /bin/busybox od -An -tu4 | sed "s/ //g"; }
+need_check() {                 # 0 = check, 1 = skip; superblock at +1024
+    [ "$(sb16 "$1" 1080)" = "61267" ] || return 0        # bad magic
+    st=$(sb16 "$1" 1082)
+    [ -n "$st" ] || return 0
+    [ $((st & 1)) -eq 0 ] && return 0                    # not clean
+    [ $((st & 2)) -ne 0 ] && return 0                    # error flag (force_fsck)
+    mnt=$(sb16 "$1" 1076); mx=$(sb16 "$1" 1078)
+    lc=$(sb32 "$1" 1088); iv=$(sb32 "$1" 1092)
+    now=$(date +%s 2>/dev/null || echo 0)
+    [ -n "$mx" ] && [ "$mx" -ne 0 ] && [ "$mx" -ne 65535 ] && [ "$mnt" -ge "$mx" ] && return 0
+    [ -n "$iv" ] && [ "$iv" -ne 0 ] && [ "$now" -gt 1000000000 ] \
+        && [ $((lc + iv)) -le "$now" ] && return 0
+    return 1
+}
+E2D=/e2fsck
+e2tried=0; e2ok=0
+run_tool() {
+    "$E2D/usr/lib/ld-linux-armhf.so.3" --library-path "$E2D/usr/lib" "$@"
+}
+get_tools() {
+    [ "$e2ok" = 1 ] && return 0
+    [ "$e2tried" = 1 ] && return 1
+    e2tried=1
+    [ -b /dev/mmcblk0p7 ] || return 1
+    mkdir -p "$E2D/usr/bin" "$E2D/usr/lib" /e2ro
+    mount -t ext4 -o ro,noload /dev/mmcblk0p7 /e2ro 2>/dev/null || return 1
+    cp -L /e2ro/bin/e2fsck /e2ro/bin/tune2fs "$E2D/usr/bin/" 2>/dev/null \
+        || { umount /e2ro; return 1; }
+    for l in ld-linux-armhf.so.3 libext2fs.so.2 libcom_err.so.2 \
+             libblkid.so.1 libuuid.so.1 libe2p.so.2 libc.so.6; do
+        cp -L "/e2ro/lib/$l" "$E2D/usr/lib/$l" 2>/dev/null || { umount /e2ro; return 1; }
+    done
+    umount /e2ro
+    # Short command for the recovery shell: the loader prefix is easy to get
+    # wrong, so wrap it.  No argument repairs the device the gate just failed
+    # on (/tmp/manrepair.target); -y skips the prompts.
+    cat > /bin/manrepair <<'WRAP'
+#!/bin/sh
+# manrepair -- repair a DM250 ext4 partition from the initramfs recovery shell.
+#   manrepair          repair the device the boot gate failed on
+#   manrepair -y       same, no prompts
+#   manrepair p8 p25   repair the named partitions
+E=/e2fsck
+[ -x "$E/usr/bin/e2fsck" ] || { echo "manrepair: e2fsck not staged" >&2; exit 1; }
+AUTO=
+[ "$1" = "-y" ] && { AUTO=-y; shift; }
+if [ $# -eq 0 ]; then
+    if [ -s /tmp/manrepair.target ]; then
+        set -- "$(cat /tmp/manrepair.target)"
+    else
+        set -- /dev/mmcblk0p8 /dev/mmcblk0p25
+    fi
+fi
+rc=0
+for d in "$@"; do
+    case "$d" in
+        [0-9]*) d=/dev/mmcblk0p$d ;;
+        p[0-9]*) d=/dev/mmcblk0$d ;;
+        mmcblk0p*) d=/dev/$d ;;
+    esac
+    if /bin/grep -q "^$d " /proc/mounts 2>/dev/null; then
+        echo "manrepair: $d is mounted; refusing" >&2
+        rc=8; continue
+    fi
+    echo "manrepair: checking $d"
+    "$E/usr/lib/ld-linux-armhf.so.3" --library-path "$E/usr/lib" \
+        "$E/usr/bin/e2fsck" -f $AUTO "$d"
+    r=$?
+    echo "manrepair: $d rc=$r"
+    case $r in 0|1) ;; *) rc=$r ;; esac
+done
+exit $rc
+WRAP
+    chmod 755 /bin/manrepair
+    e2ok=1
+    return 0
+}
+# Periodic settings must be written with the fs unmounted: tune2fs on a
+# mounted ext4 only reaches the on-disk copy, which the kernel overwrites from
+# its older in-memory superblock at the next commit (p7 reverted to -1 once).
+tune_periodic() {
+    d="$1"
+    [ "$(sb16 "$d" 1080)" = "61267" ] || return 1
+    [ "$(sb16 "$d" 1078)" = "30" ] && [ "$(sb32 "$d" 1092)" = "2592000" ] && return 0
+    run_tool "$E2D/usr/bin/tune2fs" -c 30 -i 30d "$d" >/dev/null 2>&1 \
+        || log_fsck "tune2fs failed on $d"
+}
+work=0
+for dev in /dev/mmcblk0p7 /dev/mmcblk0p8 /dev/mmcblk0p25; do
+    [ -b "$dev" ] || continue
+    [ "$(sb16 "$dev" 1080)" = "61267" ] || continue
+    if [ "$(sb16 "$dev" 1078)" != "30" ] \
+       || [ "$(sb32 "$dev" 1092)" != "2592000" ]; then
+        work=1
+    fi
+    need_check "$dev" && work=1
+done
+if [ "$work" = 1 ]; then
+    if ! get_tools; then
+        log_fsck "cannot get e2fsck/tune2fs from p7; skipping checks"
+    else
+        for dev in /dev/mmcblk0p7 /dev/mmcblk0p8 /dev/mmcblk0p25; do
+            [ -b "$dev" ] && tune_periodic "$dev"
+        done
+        for dev in /dev/mmcblk0p7 /dev/mmcblk0p8 /dev/mmcblk0p25; do
+            [ -b "$dev" ] || continue
+            need_check "$dev" || continue
+            run_tool "$E2D/usr/bin/e2fsck" -p "$dev" > "$KMSG" 2>&1
+            rc=$?
+            log_fsck "$dev rc=$rc"
+            if [ $((rc & 4)) -ne 0 ] || [ $((rc & 8)) -ne 0 ]; then
+                log_fsck "$dev needs manual repair (rc=$rc); dropping to recovery"
+                echo "$dev" > /tmp/manrepair.target
+                log_fsck "repair: run 'manrepair' (interactive) or 'manrepair -y' (auto)"
+                exec /sbin/orig/init
+            fi
+        done
+    fi
+fi
+
+# 1. p8 Alpine/TinyCore/Trixie
+for i in 1 2 3 4 5; do
+    if [ -b /dev/mmcblk0p8 ]; then
+        if ! mountpoint -q /root 2>/dev/null; then
+            mount -t ext4 -o rw /dev/mmcblk0p8 /root 2>/dev/null
+        fi
+        # mount /usr and /root before checking for init (sbin may be a symlink to /usr/sbin)
+        [ -b /dev/mmcblk0p7 ] && ! mountpoint -q /root/usr 2>/dev/null && mount -t ext4 -o rw /dev/mmcblk0p7 /root/usr 2>/dev/null
+        [ -b /dev/mmcblk0p25 ] && ! mountpoint -q /root/root 2>/dev/null && mount -t ext4 -o rw /dev/mmcblk0p25 /root/root 2>/dev/null
+        if [ -f /root/etc/init.d/rcS ] || [ -L /root/etc/init.d/rcS ]; then
+            if [ -f /root/sbin/init ] || [ -L /root/sbin/init ]; then
+                mkdir -p /root/dev
+                mknod /root/dev/console c 5 1 2>/dev/null
+                mknod /root/dev/null c 1 3 2>/dev/null
+                mount --move /proc /root/proc 2>/dev/null
+                mount --move /sys /root/sys 2>/dev/null
+                TARGET="/sbin/init"
+                [ -x /root/sbin/alpine-init ] && TARGET="/sbin/alpine-init"
+                exec /sbin/switch_root /root $TARGET
+            fi
+        fi
+    fi
+    sleep 0.2
+done
+
+# 2. SD ext4 (Debian)
+if [ -b /dev/mmcblk1p2 ]; then
+    mount -t ext4 -o ro /dev/mmcblk1p2 /root 2>/dev/null
+    if [ $? = 0 ]; then
+        umount /sys 2>/dev/null
+        umount /proc 2>/dev/null
+        exec /sbin/switch_root /root /sbin/init
+    fi
+fi
+
+exec /sbin/orig/init

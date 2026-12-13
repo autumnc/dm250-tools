@@ -116,6 +116,18 @@ echo "pre-off battery: capacity=$(cat /sys/class/power_supply/battery/capacity 2
 
 sync
 
+# Mark the ext4 filesystems for a full check on the next normal boot.  A cold
+# warp cuts power with them mounted rw, so if anything writes after the
+# snapshot the disk ends up ahead of the restored kernel's cached view;
+# e2fsck -p would otherwise skip a superblock still marked clean and never see
+# the damage.  tune2fs accepts -E force_fsck on an rw mount, and the sync done
+# after `echo disk` flushes it to eMMC before the cut.  The periodic tune2fs
+# -c/-i in initramfs is the fallback for the restore -> clean-reboot path,
+# where the final unmount clears this flag.
+for fs in /dev/mmcblk0p7 /dev/mmcblk0p8 /dev/mmcblk0p25; do
+    tune2fs -E force_fsck "$fs" || echo "force_fsck failed on $fs"
+done
+
 echo "saving ..."
 echo disk > /sys/power/state
 rc=$?
