@@ -18,6 +18,13 @@
 # This service is the userspace half of that retry, because the only honest
 # success criterion is "wlan0 has an IPv4 address", which userspace alone sees.
 # Touch /run/warpnet.off to disable it (e.g. to keep wifi deliberately off).
+#
+# Recovery is event driven: each attempt reloads the driver, starts the
+# supplicant at once and polls wpa_cli/addr instead of sleeping 3+15+15 s.  A
+# fresh `wl_android_wifi_on: Failed` in dmesg ends the attempt immediately, so
+# the doomed first dhd_open does not have to run out a deadline before the next
+# driver cycle.  (The old blind sleeps cost ~70 s on a cold restore; association
+# plus DHCP need ~10 s once a reload works.)
 
 LOG=/tmp/warpnet.log
 TICK=5
@@ -26,14 +33,96 @@ DEBOUNCE=45	# seconds without an address before acting; must exceed the
 FROZE=12	# a TICK-second sleep that really took this long means we were
 		# frozen -- i.e. a warp just resumed, not a quiesce in progress
 MAXTRY=6
-SETTLE=15	# seconds to wait after each reload attempt
+WAIT_IFACE=6	# driver reload to wlan0 registration
+WAIT_WPA=25	# association window per attempt
+WAIT_DHCP=15	# DHCP window per attempt
+DRV=/sys/class/rkwifi/driver
+IFACE=wlan0
 
 log()    { echo "$(date '+%F %T') $*" >>"$LOG"; }
 # A 169.254.x.x address is APIPA -- dhcpcd gave up, the link is not really back.
-addr4()  { ip -4 addr show wlan0 2>/dev/null \
+addr4()  { ip -4 addr show "$IFACE" 2>/dev/null \
              | /bin/grep -v 'inet 169\.254\.' \
              | /bin/grep -oE 'inet [0-9.]+' | head -1 | cut -d' ' -f2; }
 net_up() { [ -n "$(addr4)" ]; }
+iface_up() { [ -e "/sys/class/net/$IFACE" ]; }
+wpa_state() { timeout 3 wpa_cli -i "$IFACE" status 2>/dev/null \
+                | /bin/grep -a '^wpa_state=' | cut -d= -f2; }
+# Every failed dhd_open (the whole internal power-retry loop) prints one line.
+dhd_fails() { dmesg 2>/dev/null | /bin/grep -c 'wl_android_wifi_on: Failed'; }
+
+wait_iface_gone() {
+	i=0
+	while [ $i -lt 6 ] && iface_up; do sleep 0.5; i=$((i + 1)); done
+	! iface_up
+}
+
+wait_iface() {
+	i=0
+	while [ $i -lt $((WAIT_IFACE * 2)) ] && ! iface_up; do
+		sleep 0.5; i=$((i + 1))
+	done
+	iface_up
+}
+
+# One driver cycle + association + DHCP.  Returns 0 only with an IPv4 address.
+try_once() {
+	t0=$(date +%s)
+	# wpa/dhcpcd must be gone before the driver is unloaded; otherwise the
+	# open netdev blocks dhd_module_exit.  After a resume they are already
+	# down, so this is normally instant.
+	timeout 8 sv down wpa_supplicant dhcpcd 2>/dev/null
+
+	echo 0 > "$DRV" 2>/dev/null
+	wait_iface_gone
+	fails=$(dhd_fails)
+	echo 1 > "$DRV" 2>/dev/null
+	if ! wait_iface; then
+		log "attempt $n: no $IFACE after driver load ($(( $(date +%s) - t0 ))s)"
+		return 1
+	fi
+
+	log "attempt $n: $IFACE registered after $(( $(date +%s) - t0 ))s, starting supplicant"
+	# restart, not up: a supplicant left over from the previous attempt still
+	# holds the old (now destroyed) netdev's netlink and would not re-init.
+	timeout 10 sv restart wpa_supplicant 2>/dev/null
+	i=0
+	last=
+	while [ $i -lt $WAIT_WPA ]; do
+		st=$(wpa_state)
+		if [ "$st" != "$last" ]; then
+			log "attempt $n: wpa_state=${st:-?} after $(( $(date +%s) - t0 ))s"
+			last=$st
+		fi
+		[ "$st" = COMPLETED ] && break
+		# The first reload after a resume fails in dhd_open.  New failure
+		# lines mean this attempt is already lost; cycle the driver again
+		# instead of waiting out WAIT_WPA.
+		if [ $((i % 2)) -eq 0 ] && [ "$(dhd_fails)" -gt "$fails" ]; then
+			log "attempt $n: dhd_open failed after $(( $(date +%s) - t0 ))s, cycling"
+			return 1
+		fi
+		sleep 1; i=$((i + 1))
+	done
+	[ "$(wpa_state)" = COMPLETED ] || {
+		log "attempt $n: not associated within ${WAIT_WPA}s"
+		return 1
+	}
+
+	# Fresh dhcpcd: one started during the failed attempts may have given up
+	# before the handshake completed (bcmdhd never reports carrier changes).
+	timeout 10 sv restart dhcpcd 2>/dev/null
+	i=0
+	while [ $i -lt $((WAIT_DHCP * 2)) ] && ! net_up; do
+		sleep 0.5; i=$((i + 1))
+	done
+	if net_up; then
+		log "attempt $n: restored in $(( $(date +%s) - t0 ))s ($(addr4))"
+		return 0
+	fi
+	log "attempt $n: no address within ${WAIT_DHCP}s (operstate=$(cat /sys/class/net/$IFACE/operstate 2>&1))"
+	return 1
+}
 
 # Do not act while the boot-time bring-up is still in progress (dm200_wireless
 # powers the radio up and wpa_supplicant associates).
@@ -67,19 +156,8 @@ while :; do
 	n=0
 	while [ "$n" -lt "$MAXTRY" ]; do
 		n=$((n + 1))
-		echo 0 > /sys/class/rkwifi/driver 2>/dev/null
-		sleep 3
-		echo 1 > /sys/class/rkwifi/driver 2>/dev/null
-		sleep "$SETTLE"
-		sv up wpa_supplicant 2>/dev/null
-		sv up dhcpcd 2>/dev/null
-		sleep "$SETTLE"
-
-		if net_up; then
-			log "restored on attempt $n ($(addr4))"
-			break
-		fi
-		log "attempt $n failed (operstate=$(cat /sys/class/net/wlan0/operstate 2>&1))"
+		[ -e /run/warpnet.off ] && break
+		try_once && break
 	done
 	net_up || log "gave up after $MAXTRY attempts"
 
