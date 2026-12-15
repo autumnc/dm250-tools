@@ -339,6 +339,26 @@ if [ "$lid" != "0" ]; then
     # light the panel for the ~30s until lidscreen's watchdog closes it again.
     sv restart fbblank 2>/dev/null
 
+    # 空闲关屏会在存盘前把背光写成 0(合盖等 300s 足够触发),恢复后只
+    # unblank fb 面板还是黑的。按设置里的档位把背光补回去,再留个标记让
+    # app 清掉它快照里那份"已熄屏"状态并重置空闲计时。
+    bl_dir=$(ls -d /sys/class/backlight/* 2>/dev/null | head -n 1)
+    if [ -n "$bl_dir" ] && [ -r "$bl_dir/max_brightness" ]; then
+        bl_pct=$(cat /root/.pjournal-lvgl/settings/backlight 2>/dev/null)
+        case $bl_pct in ''|*[!0-9]*) bl_pct=50 ;; esac
+        [ "$bl_pct" -ge 1 ] || bl_pct=50
+        [ "$bl_pct" -le 100 ] || bl_pct=100
+        bl_max=$(cat "$bl_dir/max_brightness" 2>/dev/null)
+        case $bl_max in ''|*[!0-9]*) bl_max=0 ;; esac
+        if [ "$bl_max" -gt 0 ]; then
+            bl_raw=$((bl_pct * bl_max / 100))
+            [ "$bl_raw" -ge 1 ] || bl_raw=1
+            echo "$bl_raw" > "$bl_dir/brightness" \
+                && echo "backlight restored (${bl_pct}% -> raw $bl_raw/$bl_max)"
+        fi
+    fi
+    : > /run/pjournal-screen-wake
+
     disp_sample post-unblank >> /var/log/warp-power.log 2>/dev/null
 else
     echo "lid closed -- panel left dark; lidscreen unblanks it on open"
