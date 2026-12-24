@@ -35,6 +35,13 @@ LID=/sys/class/gpio/gpio20/value
 AC=/sys/class/power_supply/ac/online
 TICK=5
 LIMIT=300
+read_limit() {
+	v=$(cat /root/.pjournal-lvgl/settings/lid_sleep_sec 2>/dev/null)
+	case "$v" in
+	0|5|10|30|60|300|600|1200|1800|3600) LIMIT=$v ;;
+	*) LIMIT=300 ;;
+	esac
+}
 MAXFAIL=3
 MAXCUT=4
 COOLDOWN=1800
@@ -45,9 +52,12 @@ cutfails=0
 next=0
 gave_up=0
 while :; do
+	read_limit
 	if [ "$(cat $LID 2>/dev/null)" = "0" ]; then
 		closed=$((closed + TICK))
-		if [ "$closed" -ge "$LIMIT" ]; then
+		if [ "$LIMIT" = "0" ]; then
+			closed=0
+		elif [ "$closed" -ge "$LIMIT" ]; then
 			# Reset before the call so the replayed copy of this daemon
 			# starts its next five minutes from scratch instead of
 			# firing again the instant it thaws.
