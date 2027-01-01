@@ -1,0 +1,6 @@
+#!/bin/sh
+# Boot-time BLE keyboard: start when the Bluetooth power setting is on.
+if [ "$(cat /root/.pjournal-lvgl/settings/bt_power 2>/dev/null)" = "1" ] && [ -x /usr/local/bin/bt-on ]; then
+    /usr/local/bin/bt-on >/dev/null 2>&1 || true
+fi
+exec sleep inf

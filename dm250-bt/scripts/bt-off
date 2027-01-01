@@ -1,0 +1,25 @@
+#!/bin/sh
+# Stop the BLE keyboard daemon and power off the Bluetooth controller.
+SVDIR=/var/service
+SV=/usr/bin/sv
+export SVDIR
+
+pkill -x ble-kbd 2>/dev/null || true
+i=0
+while pgrep -x ble-kbd >/dev/null 2>&1 && [ $i -lt 20 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+pkill -9 -x ble-kbd 2>/dev/null || true
+for d in /sys/class/rfkill/rfkill*; do
+    [ -r "$d/type" ] || continue
+    if [ "$(cat "$d/type" 2>/dev/null)" = "bluetooth" ]; then
+        echo 0 > "$d/state" 2>/dev/null || true
+    fi
+done
+if [ -d "$SVDIR/agetty-ttyS0" ]; then
+    "$SV" up agetty-ttyS0 2>/dev/null || true
+fi
+mkdir -p /root/.pjournal-lvgl/settings
+printf '%s' 0 > /root/.pjournal-lvgl/settings/bt_power
+rm -f /tmp/bton

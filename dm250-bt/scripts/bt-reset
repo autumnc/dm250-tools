@@ -1,0 +1,8 @@
+#!/bin/sh
+# Clear stored BLE bond/CCCD so a new phone can pair.
+SET=/root/.pjournal-lvgl/settings
+rm -f "$SET/bt_bond" "$SET/bt_cccd"
+if pgrep -x ble-kbd >/dev/null 2>&1 || [ "$(cat "$SET/bt_power" 2>/dev/null)" = "1" ]; then
+    /usr/local/bin/bt-off
+    /usr/local/bin/bt-on
+fi
